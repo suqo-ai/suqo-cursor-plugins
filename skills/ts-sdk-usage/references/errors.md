@@ -105,15 +105,19 @@ not theirs. Log it loudly for your own alerting and return a generic 5xx.
 `ValidationError`/`NotFoundError` are the ones that are genuinely about the
 specific request and are safe to reflect back.
 
-## `RateLimitError` — live on five calls
+## `RateLimitError` — live on ten calls
 
 `checkoutSessions.create()` (20 sessions a minute per account),
 `bankAccounts.update()`, `bankAccounts.sendOtp()`,
 `byop.replaceCredentials()` and `byop.updateProcessingFee()` (limits not
-published). Every other call is unlimited. `retryAfter` is milliseconds: from
+published), `webhooks.testDelivery()` (10 a minute per account by default),
+and since 2.3.0 `subSellers.register()`, `.requestConsent()` and
+`.resubmitKyc()` (10 an hour per account by default, shared) and
+`subSellers.verifyConsent()` (20 an hour per account by default). Every
+other call is unlimited. `retryAfter` is milliseconds: from
 a `Retry-After` header when present (delta-seconds or HTTP-date), otherwise
 parsed from the wait the API writes into `detail` ("…Expected available in 41
-seconds." — 2.0.0+), capped at 60 s. All five are writes, so the SDK never
+seconds." — 2.0.0+), capped at 60 s. All ten are writes, so the SDK never
 retries them — wait `retryAfter` and retry yourself.
 
 ## Retries — the headline rule

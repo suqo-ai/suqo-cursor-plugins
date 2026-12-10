@@ -120,7 +120,8 @@ wire keys:
 type WebhookEventType =
   | "checkout.succeeded" | "checkout.failed"
   | "subscription.status_changed"
-  | "api_key.created" | "api_key.deleted" | "api_key.expired" | "api_key.expiring_soon";
+  | "api_key.created" | "api_key.deleted" | "api_key.expired" | "api_key.expiring_soon"
+  | "kyc.status_changed";   // 2.3.0+
 ```
 
 ### Checkout events — reshaped in 2.0.0
@@ -193,15 +194,28 @@ interface ApiKeyExpiringSoonEvent {
   event: "api_key.expiring_soon"; api_key_id: string; name: string; masked_key: string;
   expires_at: string | null; created_at: string;
 }
+
+// 2.3.0+ — the KYC of your own account, or of a sub-seller you act for, was
+// submitted, approved or rejected. account_id says which business (a
+// SubSeller.id, or your own account's id). See sub-sellers.md#kyc.
+interface KycStatusChangedEvent {
+  event: "kyc.status_changed";
+  account_id: string;
+  previous_status: "KYC_INCOMPLETE" | "KYC_VERIFICATION_PENDING" | "KYC_VERIFIED" | "KYC_RE_VERIFICATION" | string;
+  current_status: "KYC_INCOMPLETE" | "KYC_VERIFICATION_PENDING" | "KYC_VERIFIED" | "KYC_RE_VERIFICATION" | string;
+  rejection_reason: string | null;   // plain text, set only while current_status is KYC_RE_VERIFICATION
+  changed_at: string;   // ISO 8601
+  delivery_id: string;  // also in the X-SUQO-Delivery-Id header; not in Swagger's payload
+}
 ```
 
 `amount` stays a string, same decimal rule as everywhere else. `event` is
 the discriminant — narrow on it, not on which fields happen to be present.
 There is no field literally named `id` on any of these — the identifier is
 `session_id` (checkout events), `subscription_id`
-(`subscription.status_changed`) or `api_key_id` (`api_key.*`). The union is
-not exhaustive of everything SUQO might ever send: always keep a `default`
-branch.
+(`subscription.status_changed`), `api_key_id` (`api_key.*`) or `account_id`
+(`kyc.status_changed`, 2.3.0+). The union is not exhaustive of everything
+SUQO might ever send: always keep a `default` branch.
 
 **Test deliveries — from the dashboard or `webhooks.testDelivery()` — nest
 fields under a `data` key**, unlike the real shapes above. Use them to confirm
@@ -237,9 +251,10 @@ to validate payload parsing.
 5. Be idempotent — key `checkout.*` on `session_id` + `event` (a
    `checkout.failed` and a later `checkout.succeeded` can share one
    `session_id`; keying on the id alone would drop the success),
-   `subscription.status_changed` on `subscription_id` + `changed_at`, and
-   `api_key.*` on `api_key_id` + `event`; treat a repeat as a no-op.
-   Redelivery is normal; the SDK keeps no replay store of its own.
+   `subscription.status_changed` on `subscription_id` + `changed_at`,
+   `api_key.*` on `api_key_id` + `event`, and `kyc.status_changed` (2.3.0+)
+   on `account_id` + `changed_at`; treat a repeat as a no-op. Redelivery is
+   normal; the SDK keeps no replay store of its own.
 6. Never echo the body back, and never treat a field inside it as an
    authorization decision on its own — verification confirms it came from
    SUQO, not that its contents are safe to act on blindly.
@@ -258,13 +273,14 @@ suqo.webhooks.replace(id: string, params: ReplaceWebhookParams): Promise<Webhook
 suqo.webhooks.update(id: string, params: UpdateWebhookParams): Promise<Webhook>    // PATCH — partial
 suqo.webhooks.delete(id: string): Promise<void>
 suqo.webhooks.retrieveSecret(): Promise<WebhookSecret>
-suqo.webhooks.testDelivery(id: string): Promise<void>
+suqo.webhooks.testDelivery(id: string): Promise<WebhookTestDelivery>   // 2.3.0+ — was Promise<void>
 
 interface Webhook              { id: string; event: WebhookEventType | string; endpointUrl: string; isActive: boolean; createdAt: string; }
 interface CreateWebhookParams  { event: WebhookEventType | string; endpointUrl: string; isActive?: boolean; }
 interface ReplaceWebhookParams { event: WebhookEventType | string; endpointUrl: string; isActive?: boolean; }
 interface UpdateWebhookParams  { event?: WebhookEventType | string; endpointUrl?: string; isActive?: boolean; }
 interface WebhookSecret        { signingSecret: string; }   // "whsec_…"
+interface WebhookTestDelivery  { deliveryId: string | null; }   // the X-SUQO-Delivery-Id/delivery_id the test arrives with; null only if the API didn't send one
 ```
 
 - **One webhook per event per account.** A second registration for the same
@@ -280,6 +296,11 @@ interface WebhookSecret        { signingSecret: string; }   // "whsec_…"
   `verify()`.
 - `testDelivery()` only **queues** a signed test delivery and resolves once
   it's queued — it says nothing about whether your endpoint accepted it.
+  Since 2.3.0 it resolves `{ deliveryId }`, the id the test arrives with
+  (the `X-SUQO-Delivery-Id` header / `delivery_id` body field), so you can
+  match the call to the request your endpoint receives; `deliveryId` is
+  `null` only if the API didn't send one (it has since 2026-12-07). Before
+  2.3.0 it resolved `void`.
 - `Webhook.event` is typed as the known event names **or** any string, so an
   event the API adds later still decodes and can be written back as-is.
 - Reads (`list`, `retrieve`, `retrieveSecret`) retry; the five writes don't.
