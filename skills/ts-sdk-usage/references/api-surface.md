@@ -1,6 +1,6 @@
 # SUQO TypeScript SDK — exact API surface
 
-Every exported signature, verbatim, as published in `@suqo/sdk@2.2.1`'s
+Every exported signature, verbatim, as published in `@suqo/sdk@2.3.0`'s
 `dist/index.d.ts` — the SDK's own entry point calls itself "the single,
 complete public export surface... Nothing outside this file's exports is part
 of the public contract." If something is not here, it does not exist — say so
@@ -29,9 +29,13 @@ class SuqoClient {
   readonly payouts: PayoutsResource;                     // 2.2.0+
   readonly bankAccounts: BankAccountsResource;           // 2.2.0+
   readonly byop: ByopResource;                           // 2.2.0+
+  readonly subSellers: SubSellersResource;               // 2.3.0+
+  readonly notificationSettings: NotificationSettingsResource;  // 2.3.0+
 
   constructor(options: SuqoClientOptions)   // throws SuqoConfigError
 
+  withAccount(subSellerId: string): SuqoClient;  // 2.3.0+ — throws SuqoConfigError for an empty id or one with whitespace
+  get account(): string | null;             // 2.3.0+ — the sub-seller id this client acts as, or null
   get environment(): SuqoEnvironment;       // "sandbox" | "live"
   get baseUrl(): string;
   get timeout(): number;
@@ -41,17 +45,20 @@ class SuqoClient {
 }
 ```
 
-The eight resource properties are the only way to reach a resource — no
+The ten resource properties are the only way to reach a resource — no
 `*Resource` class is exported, so none can be imported or constructed
-directly. All eight share the one client's HTTP layer (same key, base URL,
-timeout and retry settings).
+directly. All ten share the one client's HTTP layer (same key, base URL,
+timeout and retry settings); `withAccount()` returns a new client sharing
+the same key/settings but sending its sub-seller id as the `Suqo-Account`
+header on every call — the original client is unchanged.
 
 **Every read** (`list`, `autoPaging`, `retrieve`, `retrieveSecret`,
 `listPaymentMethods`) retries on `NetworkError`/429/5xx up to `maxRetries`.
 **Every write** (`create`, `update`, `replace`, `delete`, `cancel`,
 `updateBillingCycle`, `resume`, `renew`, `testDelivery`, `sendOtp`,
-`replaceCredentials`, `updateProcessingFee`) is **never** retried, whatever
-`maxRetries` says — no idempotency keys exist yet.
+`replaceCredentials`, `updateProcessingFee`, `register`, `requestConsent`,
+`verifyConsent`, `resubmitKyc`) is **never** retried, whatever `maxRetries`
+says — no idempotency keys exist yet.
 
 Every method that takes an id **in the path** rejects an empty, `"."` or
 `".."` id with `SuqoConfigError` before any request (2.0.0+) —
@@ -137,7 +144,7 @@ replace(id: string, params: ReplaceWebhookParams): Promise<Webhook>  // PUT  /ap
 update(id: string, params: UpdateWebhookParams): Promise<Webhook>    // PATCH /api/v1/webhooks/{id}/ — partial
 delete(id: string): Promise<void>                                // DELETE /api/v1/webhooks/{id}/
 retrieveSecret(): Promise<WebhookSecret>                         // GET    /api/v1/webhooks/secret/
-testDelivery(id: string): Promise<void>                          // POST   /api/v1/webhooks/{id}/test-delivery/
+testDelivery(id: string): Promise<WebhookTestDelivery>           // POST   /api/v1/webhooks/{id}/test-delivery/ — 2.3.0+ (was Promise<void>)
 
 // Verification — no network call
 interface VerifyWebhookOptions {
@@ -159,8 +166,8 @@ Event payload types, for after `verify()` returns `true` and you
 `JSON.parse(rawBody)` yourself: `WebhookEvent` (the union),
 `WebhookEventType`, `CheckoutSucceededEvent`, `CheckoutFailedEvent`,
 `SubscriptionStatusChangedEvent`, `ApiKeyCreatedEvent`, `ApiKeyDeletedEvent`,
-`ApiKeyExpiredEvent`, `ApiKeyExpiringSoonEvent`. Full shapes and the
-management resource in `webhooks.md`.
+`ApiKeyExpiredEvent`, `ApiKeyExpiringSoonEvent`, `KycStatusChangedEvent`
+(2.3.0+). Full shapes and the management resource in `webhooks.md`.
 
 ## `suqo.payouts` (2.2.0+)
 
@@ -201,16 +208,64 @@ The two writes throw `PermissionDeniedError` until SUQO switches the account
 to BYOP, and both are rate-limited. **The four BYOP types (`PaymentMethod`,
 `ByopCredentials`, `UpdateByopFeeParams`, `ByopFee`) are importable from
 `@suqo/sdk` only from 2.2.1** — 2.2.0 shipped the methods without exporting
-them. Detail in `byop.md`.
+them. **`esewa_intent` is deprecated (2.3.0+)** — saving credentials for it
+is now a `ValidationError`; use `paymentType: "esewa"` with the optional
+`intentMerchantSecret` field instead. Detail in `byop.md`.
+
+## `suqo.subSellers` (2.3.0+)
+
+```ts
+list(params?: PageParams): Promise<Page<SubSeller>>                         // GET   /api/v1/sub-sellers/
+autoPaging(params?: PageParams): AsyncIterableIterator<SubSeller>
+register(params: RegisterSubSellerParams): Promise<SubSellerRegistration>    // POST  /api/v1/sub-sellers/registration/ — multipart/form-data
+requestConsent(email: string): Promise<SubSellerConsent>                     // POST  /api/v1/sub-sellers/registration/
+verifyConsent(consentId: string, params: VerifySubSellerConsentParams): Promise<SubSeller>  // POST /api/v1/sub-sellers/consent/{id}/verify/
+resubmitKyc(subSellerId: string, params: ResubmitSubSellerKycParams): Promise<SubSeller>     // PATCH /api/v1/sub-sellers/{id}/kyc/ — multipart/form-data
+```
+
+Manages *your own* sub-sellers — the businesses your account acts for. The
+API refuses these calls with a `Suqo-Account` header, so called on a
+`withAccount()` client every method throws `SuqoConfigError` before any
+request. Your own account must be KYC-verified (`KycRequiredError`
+otherwise). `register`/`requestConsent`/`resubmitKyc` share one rate limit
+(10/hour by default); `verifyConsent` has its own (20/hour by default,
+undocumented in Swagger). None of the five is retried. Detail in
+`sub-sellers.md`.
+
+## `suqo.withAccount()` and `suqo.notificationSettings` (2.3.0+)
+
+```ts
+withAccount(subSellerId: string): SuqoClient   // throws SuqoConfigError for an empty id or one with whitespace
+get account(): string | null                   // the sub-seller id this client acts as, or null
+
+// suqo.notificationSettings — only meaningful on a client returned by withAccount()
+retrieve(): Promise<NotificationSettings>                           // GET   /api/v1/configurations/notifications/
+update(params: UpdateNotificationSettingsParams): Promise<NotificationSettings>  // PATCH /api/v1/configurations/notifications/
+```
+
+`withAccount(id)` returns a new client that sends `id` as the `Suqo-Account`
+header on every call — every resource works through it the same way it does
+on the original client, with one exception: `shop.subSellers` still throws
+`SuqoConfigError`, since sub-seller management is never done "as" a
+sub-seller. `notificationSettings` is your buyer email/SMS override for the
+sub-seller a `withAccount()` client acts for — it governs only the sales
+*you* make for that business, not the business's own direct sales. Both
+methods throw `SuqoConfigError` on a client with no `account`, and
+`KycRequiredError` until the sub-seller's own KYC is verified. Neither is
+retried. Detail in `sub-sellers.md`.
 
 ## Rate limits
 
-Five calls are rate-limited and throw `RateLimitError` (with `retryAfter` in
+Ten calls are rate-limited and throw `RateLimitError` (with `retryAfter` in
 ms) past the limit: `checkoutSessions.create()` (20 a minute per account),
 `bankAccounts.update()`, `bankAccounts.sendOtp()`, `byop.replaceCredentials()`
-and `byop.updateProcessingFee()` (limits not published). All five are writes,
-so none is retried for you. The SDK's own JSDoc still calls checkout-session
-create "the API's one rate-limited endpoint" — that line predates 2.2.0.
+and `byop.updateProcessingFee()` (limits not published),
+`webhooks.testDelivery()` (10 a minute per account by default), plus, since 2.3.0,
+`subSellers.register()`/`.requestConsent()`/`.resubmitKyc()` (10 an hour by
+default, shared) and `subSellers.verifyConsent()` (20 an hour by default, per
+account). All ten are writes, so none is retried for you. The SDK's own
+JSDoc still calls checkout-session create "the API's one rate-limited
+endpoint" — that line predates 2.2.0.
 
 ## `mapHttpError`
 
@@ -246,14 +301,14 @@ function listAll<T>(firstPage: Page<T>, fetchNext: (nextUrl: string) => Promise<
 function bridgeAutoPaging<T>(fetchFirstPage: () => Promise<Page<T>>, fetchNext: (nextUrl: string) => Promise<Page<T>>, maxPages?: number): AsyncIterableIterator<T>
 ```
 
-Paginated: products, subscriptions, customers, payouts. **Not** paginated
-(a bare array): `webhooks.list()`, `bankAccounts.list()`,
+Paginated: products, subscriptions, customers, payouts, subSellers (2.3.0+).
+**Not** paginated (a bare array): `webhooks.list()`, `bankAccounts.list()`,
 `byop.listPaymentMethods()`. Full detail in `pagination.md`.
 
 ## `VERSION`
 
 ```ts
-const VERSION: string;   // the installed package version, e.g. "2.2.1"
+const VERSION: string;   // the installed package version, e.g. "2.3.0"
 ```
 
 ## Enums / unions
@@ -274,9 +329,11 @@ the six known literals. Narrow with strict `===` against
 The same "known values or any string" pattern types `Product.type`,
 `BillingPeriod.intervalType`, `ProductVat.vatType`,
 `CheckoutSession.sessionType`, `Webhook.event`, `Payout.status`
-(`"PENDING" | "COMPLETED"`) and `PaymentMethod.paymentType` — but their alias
-names (`IntervalType`, `PayoutStatus`, `PaymentType`, …) are **not exported**.
-Write the literals; don't import the alias.
+(`"PENDING" | "COMPLETED"`), `PaymentMethod.paymentType`,
+`SubSellerKyc.status` (2.3.0+) and `SubSellerKycFields.taxDocumentType`
+(2.3.0+, `"pan" | "vat"` known) — but their alias names (`IntervalType`,
+`PayoutStatus`, `PaymentType`, `KycStatus`, `TaxDocumentType`, …) are **not
+exported**. Write the literals; don't import the alias.
 
 Full model property lists are in `models.md`; the full error hierarchy is in
 `errors.md`; webhook event payload types are in `webhooks.md`.

@@ -5,11 +5,13 @@ description: >-
   checkout sessions to collect payment, listing products, customers, or
   subscriptions, cancelling, resuming, renewing or rescheduling subscriptions,
   managing and verifying webhooks, requesting payouts and verifying the payout
-  bank account by OTP, BYOP gateway credentials and fees, paging, wiring the
-  client into Express, Fastify, Next.js, or plain Node, reading SUQO error
-  responses, or testing code that calls the SDK. Provides exact method
-  signatures so the SDK is never guessed at, and the raw-body rule that most
-  broken webhook handlers get wrong.
+  bank account by OTP, BYOP gateway credentials and fees, sub-sellers
+  (registering one or asking its consent, acting as it with withAccount(), KYC
+  status and the kyc.status_changed webhook, buyer notification settings),
+  paging, wiring the client into Express, Fastify, Next.js, or plain Node,
+  reading SUQO error responses, or testing code that calls the SDK. Provides
+  exact method signatures so the SDK is never guessed at, and the raw-body rule
+  that most broken webhook handlers get wrong.
 ---
 
 # SUQO TypeScript SDK — usage
@@ -21,7 +23,7 @@ and `node:crypto` are both built in), strict TypeScript, dual ESM/CJS build.
 **Published.** `@suqo/sdk` is live on the public npm registry:
 `npm i @suqo/sdk`. Releases publish via npm OIDC Trusted Publishing (no
 stored npm tokens), with a required human approval before anything goes
-live. **This skill documents `2.2.1`.** 2.0.0 was a breaking major (checkout
+live. **This skill documents `2.3.0`.** 2.0.0 was a breaking major (checkout
 webhook payload, `customers.create()` body); code written against 1.x needs
 the upgrade notes in `references/webhooks.md` and `references/customers.md`. Links: npm
 <https://www.npmjs.com/package/@suqo/sdk>, repo
@@ -64,7 +66,8 @@ install and client construction.
 | `suqo.customers.create(params)` / `.update(id, params)` | `Customer` |
 | `suqo.webhooks.list()` / `.retrieve(id)` | `Webhook[]` / `Webhook` |
 | `suqo.webhooks.create(params)` / `.replace(id, params)` / `.update(id, params)` | `Webhook` |
-| `suqo.webhooks.delete(id)` / `.testDelivery(id)` | `void` |
+| `suqo.webhooks.delete(id)` | `void` |
+| `suqo.webhooks.testDelivery(id)` | `WebhookTestDelivery` (2.3.0+; was `void`) |
 | `suqo.webhooks.retrieveSecret()` | `WebhookSecret` |
 | `suqo.webhooks.verify(options)` | `boolean` (never throws, no network) |
 | `suqo.payouts.list(params?)` / `.autoPaging()` / `.retrieve(payoutId)` | `Page<Payout>` / iterator / `Payout` |
@@ -75,6 +78,14 @@ install and client construction.
 | `suqo.byop.listPaymentMethods()` | `PaymentMethod[]` |
 | `suqo.byop.replaceCredentials(paymentMethodId, credentials)` | `void` |
 | `suqo.byop.updateProcessingFee(paymentMethodId, { processingFee })` | `ByopFee` |
+| `suqo.subSellers.list(params?)` / `.autoPaging(params?)` (2.3.0+) | `Page<SubSeller>` / iterator |
+| `suqo.subSellers.register(params)` (2.3.0+) | `SubSellerRegistration` |
+| `suqo.subSellers.requestConsent(email)` (2.3.0+) | `SubSellerConsent` |
+| `suqo.subSellers.verifyConsent(consentId, params)` (2.3.0+) | `SubSeller` |
+| `suqo.subSellers.resubmitKyc(subSellerId, params)` (2.3.0+) | `SubSeller` |
+| `suqo.withAccount(subSellerId)` (2.3.0+) | `SuqoClient` — acts as that sub-seller |
+| `suqo.notificationSettings.retrieve()` (2.3.0+) | `NotificationSettings` — only on a `withAccount()` client |
+| `suqo.notificationSettings.update(params)` (2.3.0+) | `NotificationSettings` |
 | `mapHttpError(input)` | `SuqoError` |
 
 Those are all the calls. The package root also exports `VERSION`, the
@@ -112,9 +123,12 @@ Apply these without being asked — most bugs against this SDK are one of them.
   `replaceCredentials`/`updateProcessingFee`, regardless of `maxRetries`. No
   idempotency-key support exists yet. A `NetworkError` from a write means it
   may or may not have landed; reconcile by re-reading, don't resend blindly.
-- **Five calls are rate-limited** (`RateLimitError`, `retryAfter` in ms):
+- **Ten calls are rate-limited** (`RateLimitError`, `retryAfter` in ms):
   `checkoutSessions.create()` (20/min per account), `bankAccounts.update()`/
-  `.sendOtp()`, `byop.replaceCredentials()`/`.updateProcessingFee()`.
+  `.sendOtp()`, `byop.replaceCredentials()`/`.updateProcessingFee()`,
+  `webhooks.testDelivery()` (10/min), and since 2.3.0
+  `subSellers.register()`/`.requestConsent()`/`.resubmitKyc()` (10/hour,
+  shared) and `subSellers.verifyConsent()` (20/hour).
 - **`ValidationError` normalizes three 400 shapes** — field-keyed
   (`fieldErrors`), `detail`-shaped and bare-list (`message` only). Payout and
   bank-account refusals put a reason in `err.rawBody.code` (no typed
@@ -134,6 +148,24 @@ Apply these without being asked — most bugs against this SDK are one of them.
   an account doesn't send one — call `sendOtp()`.
 - **BYOP types need 2.2.1.** `PaymentMethod`/`ByopCredentials`/
   `UpdateByopFeeParams`/`ByopFee` aren't importable on 2.2.0.
+- **eSewa mobile payments (2.3.0+)**: `esewa_intent` is deprecated — saving
+  credentials for it is a `ValidationError`. Use `paymentType: "esewa"` with
+  the optional `intentMerchantSecret` instead; leaving it out still gets
+  buyers eSewa's web form. See `references/byop.md`.
+- **Sub-sellers (2.3.0+)**: `suqo.subSellers` manages the businesses your
+  account acts for; `suqo.withAccount(subSeller.id)` returns a new client
+  that sends every call as that business. Billing calls on a `withAccount()`
+  client need the sub-seller's own KYC (`KycRequiredError` otherwise), and
+  `subSellers.*` itself throws `SuqoConfigError` when called *on* a
+  `withAccount()` client — it only manages your own sub-sellers. See
+  `references/sub-sellers.md`.
+- **`webhooks.testDelivery()` now resolves `{ deliveryId }` (2.3.0+; was
+  `void`)** — match it against the `X-SUQO-Delivery-Id` header/`delivery_id`
+  body field the test arrives with. Existing code that discarded the return
+  value still compiles; it just has a value available now.
+- **`kyc.status_changed` (2.3.0+)** fires when your own or a sub-seller's KYC
+  is submitted, approved or rejected — `account_id` says which business. See
+  `references/sub-sellers.md#kyc` and `references/webhooks.md`.
 
 ## Webhooks
 
@@ -200,9 +232,10 @@ const rawBody = await req.text();
    (`after()`, `waitUntil`). See `templates/webhook-nextjs-route.ts`.
 5. Be idempotent — key `checkout.*` on `session_id` + `event` (a success
    and a failure share one `session_id`), `subscription.status_changed` on `subscription_id` + `changed_at`,
-   `api_key.*` on `api_key_id` + `event`. No event has a field literally
-   named `id`. Redelivery is normal; there's no replay store. Grant access
-   per checkout line item, by its `subscription_id`.
+   `api_key.*` on `api_key_id` + `event`, `kyc.status_changed` on `account_id`
+   + `changed_at`. No event has a field literally named `id`. Redelivery is
+   normal; there's no replay store. Grant access per checkout line item, by
+   its `subscription_id`.
 6. Never echo the body back, and never treat a field inside it as an
    authorization decision on its own — verification confirms it came from
    SUQO, not that its contents are safe to act on blindly.
@@ -225,6 +258,7 @@ purpose), and the dashboard's test-event quirk are in
 | `references/payouts.md` | Requesting and tracking payouts; refusal codes. |
 | `references/bank-accounts.md` | Adding the payout bank account and verifying it by emailed OTP. |
 | `references/byop.md` | Bring-your-own-payment: payment methods, gateway credentials, processing fee. |
+| `references/sub-sellers.md` | Registering/consenting a sub-seller, `withAccount()`, KYC tracking, buyer-notification overrides. |
 | `references/errors.md` | Error hierarchy (incl. `PermissionDeniedError`), the three 400 shapes, rate limits, retry rules, mapping to HTTP responses. |
 | `references/models.md` | Property tables for every model, and the short list of wire↔SDK renames. |
 | `references/pagination.md` | Manual `page`/`pageSize` vs `.autoPaging()`, and why an in-flight call can't be cancelled today. |

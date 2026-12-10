@@ -1,7 +1,7 @@
 # Models — property reference
 
 Property names and types on every response/params record, as published in
-`@suqo/sdk@2.2.1`. For the handful of fields where the SDK name differs from
+`@suqo/sdk@2.3.0`. For the handful of fields where the SDK name differs from
 the wire, both are given; everywhere else, assume plain camelCase of the
 wire's snake_case (`product_id` → `productId`) and it's correct.
 
@@ -158,6 +158,13 @@ interface CreateWebhookParams  { event: WebhookEventType | string; endpointUrl: 
 interface ReplaceWebhookParams { event: WebhookEventType | string; endpointUrl: string; isActive?: boolean; }
 interface UpdateWebhookParams  { event?: WebhookEventType | string; endpointUrl?: string; isActive?: boolean; }
 interface WebhookSecret { signingSecret: string; }
+// What testDelivery() resolves (2.3.0+; was Promise<void>).
+interface WebhookTestDelivery {
+  // The X-SUQO-Delivery-Id header / delivery_id body field the test arrives
+  // with, to match this call to the request. null only if the API didn't
+  // send one (it has since 2026-12-07).
+  deliveryId: string | null;
+}
 ```
 
 ## Payouts and bank accounts (2.2.0+)
@@ -188,12 +195,61 @@ interface PaymentMethod {
   fee: string | null; isConfigured: boolean; isVerified: boolean | null;
 }
 // ByopCredentials is a union with one member per gateway, discriminated on
-// `paymentType` (never sent). The eSewa member, for shape — the full per-gateway
-// field list is the table in byop.md:
-type EsewaCredentials = { paymentType: "esewa" | "esewa_intent"; productCode: string; merchantSecret: string };
+// `paymentType` (never sent). The eSewa members, for shape — the full
+// per-gateway field list is the table in byop.md:
+type EsewaCredentials = {
+  paymentType: "esewa"; productCode: string; merchantSecret: string;
+  intentMerchantSecret?: string;   // optional (2.3.0+) — turns on eSewa's mobile (Intent) payments
+};
+// Deprecated (2.3.0+) — retired by the API; saving credentials for it is a ValidationError.
+// Use "esewa" with intentMerchantSecret. Kept so existing code still compiles.
+type EsewaIntentCredentials = { paymentType: "esewa_intent"; productCode: string; merchantSecret: string };
 interface UpdateByopFeeParams { processingFee: string | null; }
 interface ByopFee { processingFee: string | null; }
 ```
+
+## Sub-sellers and notification settings (2.3.0+)
+
+```ts
+interface SubSellerKyc {
+  status: "KYC_INCOMPLETE" | "KYC_VERIFICATION_PENDING" | "KYC_VERIFIED" | "KYC_RE_VERIFICATION" | string;
+  rejectionReason: string | null;   // plain text, set only while status is KYC_RE_VERIFICATION
+  resubmittedAt: string | null; verifiedAt: string | null;
+}
+interface SubSeller {
+  id: string;   // "usr_…" — pass to suqo.withAccount(id)
+  email: string; legalBusinessName: string | null; kyc: SubSellerKyc; createdAt: string;
+}
+// A File (its name is used), or any Blob/bytes with an explicit filename.
+type UploadFile = (Blob & { readonly name: string }) | { filename: string; content: Blob | ArrayBuffer | Uint8Array };
+interface SubSellerKycFields {
+  legalBusinessName: string; contactPersonName: string; businessAddress: string;
+  taxDocumentType?: "pan" | "vat" | string;   // optional; number required once set
+  number?: string;                            // PAN/VAT number, >= 9 chars
+  registrationDocument: UploadFile;           // PDF, PNG, JPEG or WebP, <= 20 MB
+  businessLogo?: UploadFile;                  // <= 20 MB
+}
+interface RegisterSubSellerParams extends SubSellerKycFields {
+  email: string;
+  phone?: string;   // Nepali mobile, 10 digits starting 96/97/98
+}
+interface VerifySubSellerConsentParams { code: string; }   // the one-time code the business gave you
+interface SubSellerConsent { consentId: string; detail: string; }   // "con_…"
+// What register() resolves: created (201) or consent_requested (202, email already on SUQO).
+type SubSellerRegistration =
+  | { result: "created"; subSeller: SubSeller }
+  | ({ result: "consent_requested" } & SubSellerConsent);
+type ResubmitSubSellerKycParams = Partial<SubSellerKycFields>;   // at least one field required
+
+// What notificationSettings.retrieve()/.update() return — both channels start true.
+interface NotificationSettings { buyerEmailNotificationsEnabled: boolean; buyerSmsNotificationsEnabled: boolean; }
+type UpdateNotificationSettingsParams = Partial<NotificationSettings>;
+```
+
+`SubSellerKyc.status` and `SubSellerKycFields.taxDocumentType` follow the
+same open-union pattern as `Product.type` etc. (see `api-surface.md`) — their
+alias types (`KycStatus`, `TaxDocumentType`) aren't exported. Full detail in
+`sub-sellers.md`.
 
 ## `Page<T>` / `SubscriptionPage<T>`
 
@@ -213,5 +269,6 @@ Stays snake_case — see `webhooks.md` for the full type definitions and why.
 type WebhookEvent =
   | CheckoutSucceededEvent | CheckoutFailedEvent
   | SubscriptionStatusChangedEvent
-  | ApiKeyCreatedEvent | ApiKeyDeletedEvent | ApiKeyExpiredEvent | ApiKeyExpiringSoonEvent;
+  | ApiKeyCreatedEvent | ApiKeyDeletedEvent | ApiKeyExpiredEvent | ApiKeyExpiringSoonEvent
+  | KycStatusChangedEvent;   // 2.3.0+
 ```

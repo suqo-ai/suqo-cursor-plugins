@@ -24,8 +24,9 @@ const esewa = methods.find((m) => m.paymentType === "esewa");
 ```
 
 `PaymentMethod`: `paymentTypeId` (a UUID — what the two writes take),
-`paymentType` (`"esewa"`, `"esewa_intent"`, `"khalti"`, `"nps"`,
-`"connectips"`, `"fonepay-checkout"`, or any newer string), `alias`
+`paymentType` (`"esewa"`, `"esewa_intent"` (deprecated, see below),
+`"khalti"`, `"nps"`, `"connectips"`, `"fonepay-checkout"`, or any newer
+string), `alias`
 (`string | null`), `logo` (`string | null`), `order`, `isActive` (`false` when
 hidden), `fee` (`string | null` — your own processing fee on BYOP, `"0.00"`
 when unset; `null` for Khalti, NPS and cash, and possibly when not on BYOP),
@@ -41,6 +42,7 @@ await suqo.byop.replaceCredentials(esewa.paymentTypeId, {
   paymentType: "esewa",        // lets TypeScript check the fields; never sent
   productCode: "EPAYTEST",
   merchantSecret: process.env.ESEWA_SECRET!,
+  intentMerchantSecret: process.env.ESEWA_INTENT_SECRET,   // optional (2.3.0+) — enables eSewa mobile payments
 });
 ```
 
@@ -58,7 +60,8 @@ await suqo.byop.replaceCredentials(esewa.paymentTypeId, {
 
 | `paymentType` | Fields |
 | --- | --- |
-| `esewa`, `esewa_intent` | `productCode`, `merchantSecret` |
+| `esewa` | `productCode`, `merchantSecret`; optional `intentMerchantSecret` (2.3.0+ — your eSewa Intent access key, turns on eSewa's mobile payments; left out, mobile buyers get the web form) |
+| `esewa_intent` **(deprecated, 2.3.0+)** | `productCode`, `merchantSecret` — retired by the API (2026-11-26): saving credentials for it is now a `ValidationError` ("This payment method is not available."). Kept only so existing code still compiles; use `esewa` with `intentMerchantSecret` instead. |
 | `khalti` | `merchantSecret` |
 | `nps` | `merchantId`, `merchantName`, `apiUsername`, `apiPassword`, `merchantSecret`, `isWebhooksUrlSet: true` |
 | `connectips` | `merchantId`, `appId`, `appName`, `appPassword`, `pfx`, `pfxPassword`, `isResponseUrlConfirmation: true` |
