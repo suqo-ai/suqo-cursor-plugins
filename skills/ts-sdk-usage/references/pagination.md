@@ -1,7 +1,8 @@
 # Pagination
 
 Every paginated list endpoint (`products.list()`, `subscriptions.list()`,
-`customers.list()`, `payouts.list()`) returns the same envelope shape and
+`customers.list()`, `payouts.list()`, `subSellers.list()` (2.3.0+),
+`feeInvoices.list()` (2.5.0+)) returns the same envelope shape and
 offers two ways to walk it — manual `page`/`pageSize`, or `.autoPaging()`.
 
 **Not paginated** — these return a plain array, with no `autoPaging()`:

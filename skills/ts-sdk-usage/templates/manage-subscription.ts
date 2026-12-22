@@ -1,4 +1,4 @@
-import type { CheckoutSessionResponse, MessageResponse } from "@suqo/sdk";
+import type { MessageResponse, SubscriptionRenewal } from "@suqo/sdk";
 import { getSuqoClient } from "./suqo-client.js";
 import { handleSubscriptionWrite } from "./subscription-error-handling.js";
 
@@ -35,8 +35,13 @@ export async function resumeSubscription(subscriptionId: string): Promise<Messag
  * Send the buyer to `checkoutUrl`; the outcome arrives as a checkout.* webhook
  * whose session_id equals the returned `publicId`. A cancelled or archived
  * subscription, or a paid one-time purchase, throws ValidationError.
+ *
+ * 2.5.0+: when the subscription's renewal credit pays the whole renewal, no
+ * session is opened and this resolves a `RenewalCoveredByCredit` instead
+ * (`code: "covered_by_credit"`, details in `coveredByCredit`), with nothing
+ * to pay and no `checkoutUrl`. Narrow with `"checkoutUrl" in renewal`.
  */
-export async function renewSubscription(subscriptionId: string): Promise<CheckoutSessionResponse> {
+export async function renewSubscription(subscriptionId: string): Promise<SubscriptionRenewal> {
   return getSuqoClient().subscriptions.renew(subscriptionId);
 }
 
@@ -66,5 +71,10 @@ export async function handleResumeSubscription(subscriptionId: string): Promise<
 }
 
 export async function handleRenewSubscription(subscriptionId: string): Promise<{ status: number; body: unknown }> {
-  return handleSubscriptionWrite(() => renewSubscription(subscriptionId), 201);
+  const result = await handleSubscriptionWrite(() => renewSubscription(subscriptionId), 201);
+  // A credit-covered renewal opens no checkout session, so it's a 200, not a 201.
+  if (result.status === 201 && typeof result.body === "object" && result.body !== null && !("checkoutUrl" in result.body)) {
+    return { status: 200, body: result.body };
+  }
+  return result;
 }

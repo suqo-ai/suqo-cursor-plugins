@@ -1,6 +1,6 @@
 # SUQO TypeScript SDK — exact API surface
 
-Every exported signature, verbatim, as published in `@suqo/sdk@2.3.0`'s
+Every exported signature, verbatim, as published in `@suqo/sdk@2.5.0`'s
 `dist/index.d.ts` — the SDK's own entry point calls itself "the single,
 complete public export surface... Nothing outside this file's exports is part
 of the public contract." If something is not here, it does not exist — say so
@@ -31,6 +31,7 @@ class SuqoClient {
   readonly byop: ByopResource;                           // 2.2.0+
   readonly subSellers: SubSellersResource;               // 2.3.0+
   readonly notificationSettings: NotificationSettingsResource;  // 2.3.0+
+  readonly feeInvoices: FeeInvoicesResource;             // 2.5.0+
 
   constructor(options: SuqoClientOptions)   // throws SuqoConfigError
 
@@ -45,27 +46,29 @@ class SuqoClient {
 }
 ```
 
-The ten resource properties are the only way to reach a resource — no
+The eleven resource properties are the only way to reach a resource — no
 `*Resource` class is exported, so none can be imported or constructed
-directly. All ten share the one client's HTTP layer (same key, base URL,
+directly. All eleven share the one client's HTTP layer (same key, base URL,
 timeout and retry settings); `withAccount()` returns a new client sharing
 the same key/settings but sending its sub-seller id as the `Suqo-Account`
 header on every call — the original client is unchanged.
 
 **Every read** (`list`, `autoPaging`, `retrieve`, `retrieveSecret`,
-`listPaymentMethods`) retries on `NetworkError`/429/5xx up to `maxRetries`.
+`listPaymentMethods`, `retrieveMdr`) retries on `NetworkError`/429/5xx up to
+`maxRetries` — only `GET`s retry.
 **Every write** (`create`, `update`, `replace`, `delete`, `cancel`,
-`updateBillingCycle`, `resume`, `renew`, `testDelivery`, `sendOtp`,
-`replaceCredentials`, `updateProcessingFee`, `register`, `requestConsent`,
-`verifyConsent`, `resubmitKyc`) is **never** retried, whatever `maxRetries`
+`updateBillingCycle`, `resume`, `renew`, `changePreview`, `change`,
+`cancelScheduledChange`, `testDelivery`, `sendOtp`, `replaceCredentials`,
+`updateProcessingFee`, `register`, `requestConsent`, `verifyConsent`,
+`resubmitKyc`, `updateMdr`) is **never** retried, whatever `maxRetries`
 says — no idempotency keys exist yet.
 
 Every method that takes an id **in the path** rejects an empty, `"."` or
 `".."` id with `SuqoConfigError` before any request (2.0.0+) —
 `subscriptions.renew()` and `updateBillingCycle()` send theirs in the body
-and don't check it; the webhook methods also
-reject `"secret"`, and the bank-account methods reject anything that isn't a
-positive integer.
+and don't check it; the webhook methods also reject `"secret"`. (The
+bank-account methods rejected anything but a positive integer through 2.4.x;
+since 2.5.0 they take the `bnkac_…` string and get only the common check.)
 
 ## `suqo.products`
 
@@ -90,7 +93,12 @@ create(params: CreateSubscriptionParams): Promise<CreateSubscriptionResponse>  /
 cancel(id: string): Promise<MessageResponse>                                   // POST /api/v1/subscriptions/{id}/cancel/
 updateBillingCycle(params: UpdateBillingCycleParams): Promise<MessageResponse> // POST /api/v1/subscriptions/update-billing-cycle/
 resume(id: string): Promise<MessageResponse>                                   // POST /api/v1/subscriptions/{id}/resume/
-renew(subscriptionId: string): Promise<CheckoutSessionResponse>                // POST /api/v1/subscription/renew/  (singular) — 2.0.0+
+renew(subscriptionId: string): Promise<SubscriptionRenewal>                    // POST /api/v1/subscription/renew/  (singular) — 2.0.0+; Promise<CheckoutSessionResponse> before 2.5.0
+changePreview(id: string, params: PlanChangeParams): Promise<PlanChangeQuote>  // POST /api/v1/subscriptions/{id}/change-preview/ — 2.4.0+
+change(id: string, params: PlanChangeParams): Promise<PlanChangeQuote>         // POST /api/v1/subscriptions/{id}/change/         — 2.4.0+
+cancelScheduledChange(id: string): Promise<void>                               // DELETE /api/v1/subscriptions/{id}/scheduled-change/ — 2.5.0+
+
+type SubscriptionRenewal = CheckoutSessionResponse | RenewalCoveredByCredit;   // 2.5.0+
 ```
 
 - `create()` is **legacy** since 2.0.0 — prefer `checkoutSessions.create()`.
@@ -102,7 +110,20 @@ renew(subscriptionId: string): Promise<CheckoutSessionResponse>                /
 - `renew()` opens a checkout session for the next payment, reusing the
   subscription's customer and billing period — how an inactive subscription
   is restarted. The id travels in the body (`subscription_id`), not the path.
-- `updateBillingCycle` is collection-level too: the id is in the body.
+  **Since 2.5.0 it resolves `SubscriptionRenewal`**: `RenewalCoveredByCredit`
+  (no session, nothing to pay) when renewal credit covers the whole renewal.
+  Narrow with `"checkoutUrl" in result`.
+- `updateBillingCycle` is collection-level too: the id is in the body. Since
+  2.5.0 it's refused with a 422 (`ServerError`) while a plan change is booked.
+- `changePreview()`/`change()` (2.4.0+) move a subscription onto another
+  price — `changePreview()` is side-effect-free, `change()` applies it. Not
+  auto-retried, even `changePreview()` despite changing nothing. Since 2.5.0
+  `PlanChangeParams` takes an optional `prorationMode`
+  (`"prorate_immediately"` default, or `"next_billing_date"` to book the
+  switch for the current expiry, shown as `Subscription.scheduledChange`);
+  `cancelScheduledChange(id)` withdraws a booking. Refusals **and field
+  errors** answer 422 → `ServerError` with `status` 422. Detail in
+  `subscriptions.md#changing-the-plan-240`.
 - One-time purchases (`intervalType: "one_time"`) appear in `list()` but
   can't be cancelled, resumed, rescheduled or renewed — `ValidationError`.
 
@@ -130,8 +151,9 @@ retrieve(id: string): Promise<CheckoutSession>                                  
 
 The recommended way to collect payment. `create()` is rate-limited (20 a
 minute per account). `retrieve()` only serves an **open** session — paid,
-expired, unknown or someone else's throws `NotFoundError`. Detail in
-`checkout-sessions.md`.
+expired, unknown or someone else's throws `NotFoundError`. Since 2.5.0 both
+`CheckoutSessionResponse` and `CheckoutSession` carry `reason`, `proration`
+and `planSwitch`. Detail in `checkout-sessions.md`.
 
 ## `suqo.webhooks`
 
@@ -165,9 +187,15 @@ what `verify()` takes.
 Event payload types, for after `verify()` returns `true` and you
 `JSON.parse(rawBody)` yourself: `WebhookEvent` (the union),
 `WebhookEventType`, `CheckoutSucceededEvent`, `CheckoutFailedEvent`,
-`SubscriptionStatusChangedEvent`, `ApiKeyCreatedEvent`, `ApiKeyDeletedEvent`,
+`SubscriptionStatusChangedEvent`, `SubscriptionRenewalReminderEvent` plus its
+`RenewalReminderType` (2.4.0+), `ApiKeyCreatedEvent`, `ApiKeyDeletedEvent`,
 `ApiKeyExpiredEvent`, `ApiKeyExpiringSoonEvent`, `KycStatusChangedEvent`
-(2.3.0+). Full shapes and the management resource in `webhooks.md`.
+(2.3.0+), and since 2.5.0 `SubscriptionPlanChangedEvent`,
+`SubscriptionScheduledChangeCancelledEvent`, `InvoiceIssuedEvent`,
+`InvoicePaidEvent`, `InvoiceReminderEvent`. Every event type gained a
+`delivery_id` in 2.4.0 — required on `KycStatusChangedEvent` and the five
+2.5.0 events, optional on the rest. Full shapes and the management resource
+in `webhooks.md`.
 
 ## `suqo.payouts` (2.2.0+)
 
@@ -186,15 +214,19 @@ with the reason in `err.rawBody.code`. Detail in `payouts.md`.
 ```ts
 list(): Promise<BankAccount[]>                                          // GET    /api/v1/bank-accounts/ — not paginated
 create(params: CreateBankAccountParams): Promise<BankAccount>          // POST   /api/v1/bank-accounts/ — starts unverified
-retrieve(id: number): Promise<BankAccount>                              // GET    /api/v1/bank-accounts/{id}/
-update(id: number, params: UpdateBankAccountParams): Promise<BankAccount>  // PATCH /api/v1/bank-accounts/{id}/ — verifies with the OTP
-delete(id: number): Promise<void>                                       // DELETE /api/v1/bank-accounts/{id}/
-sendOtp(id: number): Promise<void>                                      // POST   /api/v1/bank-accounts/{id}/send-otp/
+retrieve(id: BankAccountId): Promise<BankAccount>                       // GET    /api/v1/bank-accounts/{id}/
+update(id: BankAccountId, params: UpdateBankAccountParams): Promise<BankAccount>  // PATCH /api/v1/bank-accounts/{id}/ — verifies with the OTP
+delete(id: BankAccountId): Promise<void>                                // DELETE /api/v1/bank-accounts/{id}/
+sendOtp(id: BankAccountId): Promise<void>                               // POST   /api/v1/bank-accounts/{id}/send-otp/
+
+type BankAccountId = string | number;   // not exported; number is deprecated
 ```
 
-`id` is a **number** — the one integer id in the SDK. `update()` always needs
-the emailed `code` (a string). `update()` and `sendOtp()` are rate-limited.
-Detail in `bank-accounts.md`.
+Since 2.5.0 `BankAccount.id` is a **string** (`"bnkac_…"`) — it was the one
+integer id in the SDK through 2.4.x. The methods still accept a `number`
+(deprecated, kept so 2.x code compiles). `update()` always needs the emailed
+`code` (a string). `update()` and `sendOtp()` are rate-limited. Detail in
+`bank-accounts.md`.
 
 ## `suqo.byop` (2.2.0+)
 
@@ -208,8 +240,10 @@ The two writes throw `PermissionDeniedError` until SUQO switches the account
 to BYOP, and both are rate-limited. **The four BYOP types (`PaymentMethod`,
 `ByopCredentials`, `UpdateByopFeeParams`, `ByopFee`) are importable from
 `@suqo/sdk` only from 2.2.1** — 2.2.0 shipped the methods without exporting
-them. **`esewa_intent` is deprecated (2.3.0+)** — saving credentials for it
-is now a `ValidationError`; use `paymentType: "esewa"` with the optional
+them. **`esewa_intent` was deprecated in 2.3.0 and removed outright in
+2.4.0** — it is no longer a member of `ByopCredentials`/`PaymentType` at
+all, so code assigning `paymentType: "esewa_intent"` directly no longer
+type-checks; use `paymentType: "esewa"` with the optional
 `intentMerchantSecret` field instead. Detail in `byop.md`.
 
 ## `suqo.subSellers` (2.3.0+)
@@ -221,6 +255,8 @@ register(params: RegisterSubSellerParams): Promise<SubSellerRegistration>    // 
 requestConsent(email: string): Promise<SubSellerConsent>                     // POST  /api/v1/sub-sellers/registration/
 verifyConsent(consentId: string, params: VerifySubSellerConsentParams): Promise<SubSeller>  // POST /api/v1/sub-sellers/consent/{id}/verify/
 resubmitKyc(subSellerId: string, params: ResubmitSubSellerKycParams): Promise<SubSeller>     // PATCH /api/v1/sub-sellers/{id}/kyc/ — multipart/form-data
+retrieveMdr(subSellerId: string): Promise<SubSellerMdr>                                      // GET   /api/v1/sub-sellers/{id}/mdr/ — 2.5.0+
+updateMdr(subSellerId: string, params: UpdateSubSellerMdrParams): Promise<SubSellerMdr>      // PATCH /api/v1/sub-sellers/{id}/mdr/ — 2.5.0+, partial
 ```
 
 Manages *your own* sub-sellers — the businesses your account acts for. The
@@ -229,8 +265,22 @@ API refuses these calls with a `Suqo-Account` header, so called on a
 request. Your own account must be KYC-verified (`KycRequiredError`
 otherwise). `register`/`requestConsent`/`resubmitKyc` share one rate limit
 (10/hour by default); `verifyConsent` has its own (20/hour by default,
-undocumented in Swagger). None of the five is retried. Detail in
-`sub-sellers.md`.
+undocumented in Swagger). None of the five is retried. `retrieveMdr`/
+`updateMdr` (2.5.0+) read and set your MDR on that sub-seller's BYOP
+payments; `updateMdr` with neither field throws `SuqoConfigError`, and isn't
+retried. Detail in `sub-sellers.md`.
+
+## `suqo.feeInvoices` (2.5.0+)
+
+```ts
+list(params?: PageParams): Promise<Page<FeeInvoice>>         // GET /api/v1/fee-invoices/ — newest period first
+autoPaging(params?: PageParams): AsyncIterableIterator<FeeInvoice>
+```
+
+The monthly BYOP fee invoices on your sub-seller links — the ones you issued
+for your MDR, and SUQO's own. Like `subSellers`, throws `SuqoConfigError` on
+a `withAccount()` client and needs your own KYC (`KycRequiredError`). Detail
+in `sub-sellers.md#your-mdr-and-fee-invoices-250`.
 
 ## `suqo.withAccount()` and `suqo.notificationSettings` (2.3.0+)
 
@@ -245,9 +295,9 @@ update(params: UpdateNotificationSettingsParams): Promise<NotificationSettings> 
 
 `withAccount(id)` returns a new client that sends `id` as the `Suqo-Account`
 header on every call — every resource works through it the same way it does
-on the original client, with one exception: `shop.subSellers` still throws
-`SuqoConfigError`, since sub-seller management is never done "as" a
-sub-seller. `notificationSettings` is your buyer email/SMS override for the
+on the original client, with two exceptions: `shop.subSellers` and (2.5.0+)
+`shop.feeInvoices` throw `SuqoConfigError`, since sub-seller management is
+never done "as" a sub-seller. `notificationSettings` is your buyer email/SMS override for the
 sub-seller a `withAccount()` client acts for — it governs only the sales
 *you* make for that business, not the business's own direct sales. Both
 methods throw `SuqoConfigError` on a client with no `account`, and
@@ -301,14 +351,15 @@ function listAll<T>(firstPage: Page<T>, fetchNext: (nextUrl: string) => Promise<
 function bridgeAutoPaging<T>(fetchFirstPage: () => Promise<Page<T>>, fetchNext: (nextUrl: string) => Promise<Page<T>>, maxPages?: number): AsyncIterableIterator<T>
 ```
 
-Paginated: products, subscriptions, customers, payouts, subSellers (2.3.0+).
+Paginated: products, subscriptions, customers, payouts, subSellers (2.3.0+),
+feeInvoices (2.5.0+).
 **Not** paginated (a bare array): `webhooks.list()`, `bankAccounts.list()`,
 `byop.listPaymentMethods()`. Full detail in `pagination.md`.
 
 ## `VERSION`
 
 ```ts
-const VERSION: string;   // the installed package version, e.g. "2.3.0"
+const VERSION: string;   // the installed package version, e.g. "2.5.0"
 ```
 
 ## Enums / unions
@@ -330,10 +381,25 @@ The same "known values or any string" pattern types `Product.type`,
 `BillingPeriod.intervalType`, `ProductVat.vatType`,
 `CheckoutSession.sessionType`, `Webhook.event`, `Payout.status`
 (`"PENDING" | "COMPLETED"`), `PaymentMethod.paymentType`,
-`SubSellerKyc.status` (2.3.0+) and `SubSellerKycFields.taxDocumentType`
-(2.3.0+, `"pan" | "vat"` known) — but their alias names (`IntervalType`,
-`PayoutStatus`, `PaymentType`, `KycStatus`, `TaxDocumentType`, …) are **not
-exported**. Write the literals; don't import the alias.
+`SubSellerKyc.status` (2.3.0+), `SubSellerKycFields.taxDocumentType`
+(2.3.0+, `"pan" | "vat"` known), `PlanChangeQuote.type`/`.basis` (2.4.0+,
+`"upgrade" | "downgrade" | "lateral"` / `"last_payment" | "current_price"`
+known), and since 2.5.0 `PlanChangeQuote.prorationMode`
+(`"prorate_immediately" | "next_billing_date"`), the `reason` on checkout
+sessions and plan-change quotes (`"new" | "renewal" | "plan_change" |
+"billing_fee"`), `SubSellerMdr.mdrType` (`"percent" | "fixed"`) and
+`FeeInvoice.mode`/`.status` (`"test" | "live"` / `"open" | "paid"`) — but
+their alias names (`IntervalType`, `PayoutStatus`, `PaymentType`,
+`KycStatus`, `TaxDocumentType`, `ProrationMode`, `CheckoutSessionReason`,
+`FeeType`, `GatewayMode`, …) are **not exported**. Write the literals; don't
+import the alias. (`PlanChangeParams.prorationMode`, the input, is a closed
+`"prorate_immediately" | "next_billing_date"`.)
+
+**One exception: `RenewalReminderType` (2.4.0+) is exported by name** —
+`SubscriptionRenewalReminderEvent.reminder_type`'s known values
+(`"before_early" | "before_two_days" | "expiry" | "after_three_days" |
+"after_seven_days"`, plus any other string) can be imported directly, unlike
+every alias in the paragraph above.
 
 Full model property lists are in `models.md`; the full error hierarchy is in
 `errors.md`; webhook event payload types are in `webhooks.md`.
