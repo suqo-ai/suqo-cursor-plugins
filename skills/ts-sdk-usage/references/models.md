@@ -1,7 +1,7 @@
 # Models — property reference
 
 Property names and types on every response/params record, as published in
-`@suqo/sdk@2.3.0`. For the handful of fields where the SDK name differs from
+`@suqo/sdk@2.5.0`. For the handful of fields where the SDK name differs from
 the wire, both are given; everywhere else, assume plain camelCase of the
 wire's snake_case (`product_id` → `productId`) and it's correct.
 
@@ -23,7 +23,9 @@ Several string fields are typed as their known values **or** any string, so a
 value the API adds later still decodes: `Product.type`,
 `BillingPeriod.intervalType`, `ProductVat.vatType`,
 `CheckoutSession.sessionType`, `Webhook.event`, `Payout.status`,
-`PaymentMethod.paymentType`, and `Subscription.status`. Only
+`PaymentMethod.paymentType`, `Subscription.status`, and since 2.5.0
+`PlanChangeQuote.prorationMode`, `reason` (checkout sessions and plan-change
+quotes), `SubSellerMdr.mdrType` and `FeeInvoice.mode`/`.status`. Only
 `SubscriptionStatus` is exported (as a constant object + type); the other
 aliases aren't — write the literals.
 
@@ -70,7 +72,18 @@ interface Subscription {
   subscriptionId: string; status: SubscriptionStatus; isActive: boolean;
   customer: SubscriptionCustomer; product: SubscriptionProduct | null;
   currentPeriodStart: string | null; currentPeriodEnd: string | null;
-  nextBillingCycle: string | null; createdAt: string;
+  nextBillingCycle: string | null;
+  scheduledChange: ScheduledPlanChange | null;   // 2.5.0+ — booked with prorationMode "next_billing_date"
+  creditBalance: string;                          // 2.5.0+ — renewal credit, decimal string, "0.00" when none
+  createdAt: string;
+}
+// 2.5.0+
+interface ScheduledPlanChangeCustom { name: string; amount: string; intervalType: "day" | "week" | "month" | "year" | "one_time" | string; intervalCount: number; }
+interface ScheduledPlanChange {
+  pbpId: string | null; custom: ScheduledPlanChangeCustom | null;   // exactly one is set
+  effectiveDate: string;   // the current expiry, kept as sent
+  locked: boolean;         // true once a renewal was paid at the new price — no longer cancellable
+  createdAt: string;
 }
 ```
 
@@ -117,7 +130,54 @@ interface CreateSubscriptionResponse {
 }
 interface UpdateBillingCycleParams { subscriptionId: string; nextBillingCycle: string; }
 interface MessageResponse { message: string; }   // cancel, updateBillingCycle, resume
+
+// 2.4.0+ — changePreview()/change(). Two shapes, never mixed, like a checkout item.
+type PlanChangeParams = ({
+  pbpId: string;                                      // one of your own active prices
+  name?: never; amount?: never; intervalType?: never; intervalCount?: never;
+} | {
+  name: string; amount: string;                       // decimal string, minimum 50
+  intervalType: "day" | "week" | "month" | "year";    // no "one_time"
+  intervalCount: number;
+  pbpId?: never;
+}) & {
+  prorationMode?: "prorate_immediately" | "next_billing_date";   // 2.5.0+ — default "prorate_immediately"
+};
+interface PlanSwitchPlan {   // 2.5.0+ — one side of a plan switch
+  pbpId: string | null; name: string | null;
+  price: number | null;      // whole NPR, offer applied, VAT included; null if SUQO can't price it
+  intervalType: "day" | "week" | "month" | "year" | "one_time" | string; intervalCount: number;
+}
+interface PlanChangeQuote {   // what changePreview()/change() both return
+  currentPlan: PlanSwitchPlan | null; newPlan: PlanSwitchPlan | null;   // 2.5.0+
+  type: "upgrade" | "downgrade" | "lateral" | string;
+  basis: "last_payment" | "current_price" | string | null;            // null for next_billing_date (2.5.0+)
+  currentDailyRate: string | null; newDailyRate: string | null;       // decimal strings, four places; null for next_billing_date
+  remainingDays: number | null;                                       // null for next_billing_date
+  amountDue: number;    // whole NPR, VAT inside — a number, not a decimal string
+  daysAdded: number;    // can be negative
+  creditAdded: string | null;                          // 2.5.0+ — decimal string, two places; null for next_billing_date
+  newExpiryDate: string;                               // "YYYY-MM-DD"
+  effectiveDate: string | null;                        // 2.5.0+ — when the new plan starts; kept as sent
+  prorationMode: "prorate_immediately" | "next_billing_date" | string;  // 2.5.0+
+  renewalAmount: number | null;                        // 2.5.0+ — next_billing_date only, whole NPR, indicative
+  checkoutSessionId: string | null; checkoutUrl: string | null;  // set only by change() on an upgrade
+  reason: CheckoutSessionReason | null; proration: CheckoutSessionProration | null; planSwitch: PlanSwitch | null;  // 2.5.0+ — see checkout sessions below
+}
+
+// 2.5.0+ — what subscriptions.renew() resolves.
+type SubscriptionRenewal = CheckoutSessionResponse | RenewalCoveredByCredit;
+interface RenewalCoveredByCredit { detail: string; code: "covered_by_credit"; coveredByCredit: CoveredByCredit; }
+interface CoveredByCredit {   // dates "YYYY-MM-DD", amounts decimal strings
+  today: string; autoRenewsOn: string; coveredUntil: string | null;
+  planName: string; intervalLabel: string; currency: string;
+  renewalPrice: string; youPay: string /* always "0.00" */; creditLeft: string;
+}
 ```
+
+`PlanChangeQuote.amountDue`, `.renewalAmount` and `PlanSwitchPlan.price` are
+whole-NPR `number`s — the exceptions to the decimal-string rule, alongside
+`Offer.discountAmount` and `CheckoutSessionProration.amountDue`.
 
 ## Checkout sessions (2.0.0+)
 
@@ -131,7 +191,20 @@ interface PartnerPricedItemInput {
 }
 type CheckoutItemInput = CatalogueItemInput | PartnerPricedItemInput;
 interface CreateCheckoutSessionParams { items: CheckoutItemInput[]; returnUrl: string; customerId?: string; }
-interface CheckoutSessionResponse { publicId: string; expiresAt: string; checkoutUrl: string; }  // also what subscriptions.renew() returns
+// 2.5.0+ — on CheckoutSessionResponse, CheckoutSession and PlanChangeQuote.
+type CheckoutSessionReason = "new" | "renewal" | "plan_change" | "billing_fee" | string;   // alias not exported
+interface CheckoutSessionProration {   // plan-change sessions only
+  type: "upgrade" | "downgrade" | "lateral" | string; basis: "last_payment" | "current_price" | string | null;
+  currentDailyRate: string; newDailyRate: string; remainingDays: number;
+  amountDue: number;      // whole NPR
+  creditAdded: string; daysAdded: number; newExpiryDate: string;
+}
+interface PlanSwitch { oldPlan: PlanSwitchPlan; newPlan: PlanSwitchPlan; }
+
+interface CheckoutSessionResponse {   // also what subscriptions.renew() returns when it opens a session
+  publicId: string; expiresAt: string; checkoutUrl: string;
+  reason: CheckoutSessionReason | null; proration: CheckoutSessionProration | null; planSwitch: PlanSwitch | null;  // 2.5.0+
+}
 
 interface CheckoutLineItem {
   name: string; amount: string; pbpId: string | null; currency: string;
@@ -140,13 +213,15 @@ interface CheckoutLineItem {
   currentPeriodEnd: string | null; extendsTo: string | null; nextPaymentDue: string | null;
   imageUrls?: string[]; planName?: string | null;
   subscriptionId?: string;            // 2.1.0+
+  creditBalance?: string; creditApplied?: string; payableAmount?: string;   // 2.5.0+ — renewal items with credit only; decimal strings
 }
 interface CheckoutSeller { id: string; phone: string; businessLogo: string | null; businessName: string; }
 interface CheckoutSession {
   publicId: string; lineItems: CheckoutLineItem[]; customerId: string | null;
   sellerDetails: CheckoutSeller; returnUrl: string; expiresAt: string;
   completedAt: string | null; isExpired: boolean;
-  sessionType: "subscription" | "billing" | string | null;
+  sessionType: "subscription" | "billing" | "parent_invoice" | string | null;   // "parent_invoice" 2.5.0+
+  reason: CheckoutSessionReason | null; proration: CheckoutSessionProration | null; planSwitch: PlanSwitch | null;  // 2.5.0+
 }
 ```
 
@@ -176,7 +251,7 @@ interface Payout {
   requestedDate: string; paidDate: string | null; receiptUrl: string | null;
 }
 interface BankAccount {
-  id: number;                         // the one integer id in the SDK
+  id: string;                         // "bnkac_…" since 2.5.0 — was a number through 2.4.x
   bankName: string; accountName: string; branch: string;
   accountNumberMasked: string;        // full number until verified
   verifiedAt: string | null; createdAt: string; updatedAt: string;
@@ -190,20 +265,20 @@ interface UpdateBankAccountParams { code: string; bankName?: string; accountName
 ```ts
 interface PaymentMethod {
   companyId: string; paymentTypeId: string;
-  paymentType: "esewa" | "esewa_intent" | "khalti" | "nps" | "connectips" | "fonepay-checkout" | string;
+  paymentType: "esewa" | "khalti" | "nps" | "connectips" | "fonepay-checkout" | string;
   alias: string | null; logo: string | null; order: number; isActive: boolean;
   fee: string | null; isConfigured: boolean; isVerified: boolean | null;
 }
 // ByopCredentials is a union with one member per gateway, discriminated on
-// `paymentType` (never sent). The eSewa members, for shape — the full
+// `paymentType` (never sent). The eSewa member, for shape — the full
 // per-gateway field list is the table in byop.md:
 type EsewaCredentials = {
   paymentType: "esewa"; productCode: string; merchantSecret: string;
   intentMerchantSecret?: string;   // optional (2.3.0+) — turns on eSewa's mobile (Intent) payments
 };
-// Deprecated (2.3.0+) — retired by the API; saving credentials for it is a ValidationError.
-// Use "esewa" with intentMerchantSecret. Kept so existing code still compiles.
-type EsewaIntentCredentials = { paymentType: "esewa_intent"; productCode: string; merchantSecret: string };
+// "esewa_intent" was a deprecated member here (2.3.0, kept so existing code
+// still compiled) and is gone outright as of 2.4.0 — there is no
+// EsewaIntentCredentials any more. See byop.md.
 interface UpdateByopFeeParams { processingFee: string | null; }
 interface ByopFee { processingFee: string | null; }
 ```
@@ -244,6 +319,22 @@ type ResubmitSubSellerKycParams = Partial<SubSellerKycFields>;   // at least one
 // What notificationSettings.retrieve()/.update() return — both channels start true.
 interface NotificationSettings { buyerEmailNotificationsEnabled: boolean; buyerSmsNotificationsEnabled: boolean; }
 type UpdateNotificationSettingsParams = Partial<NotificationSettings>;
+
+// 2.5.0+ — subSellers.retrieveMdr()/updateMdr(). Both null = no MDR.
+interface SubSellerMdr { mdrType: "percent" | "fixed" | string | null; mdrValue: string | null; }   // mdrValue: decimal string, two places
+interface UpdateSubSellerMdrParams { mdrType?: "percent" | "fixed" | null; mdrValue?: string | null; }   // partial; at least one field
+
+// 2.5.0+ — feeInvoices.list()/autoPaging().
+interface FeeInvoice {
+  number: string;            // "SQ-FI-000123" — invoice_id on the invoice.* webhooks
+  issuer: string;            // your own usr_… id for your MDR, or "suqo"
+  payer: string;             // the sub-seller that owes it (usr_…)
+  period: string;            // "YYYY-MM-DD", first day of the month (Asia/Kathmandu) — the webhook's period is "YYYY-MM"
+  mode: "test" | "live" | string;
+  amount: string; paidAmount: string;   // decimal strings, three places
+  paidAt: string | null;     // null while open; +05:45 (the webhook's paid_at is UTC)
+  status: "open" | "paid" | string;
+}
 ```
 
 `SubSellerKyc.status` and `SubSellerKycFields.taxDocumentType` follow the
@@ -269,6 +360,14 @@ Stays snake_case — see `webhooks.md` for the full type definitions and why.
 type WebhookEvent =
   | CheckoutSucceededEvent | CheckoutFailedEvent
   | SubscriptionStatusChangedEvent
+  | SubscriptionRenewalReminderEvent   // 2.4.0+
   | ApiKeyCreatedEvent | ApiKeyDeletedEvent | ApiKeyExpiredEvent | ApiKeyExpiringSoonEvent
-  | KycStatusChangedEvent;   // 2.3.0+
+  | KycStatusChangedEvent   // 2.3.0+
+  | SubscriptionPlanChangedEvent | SubscriptionScheduledChangeCancelledEvent   // 2.5.0+
+  | InvoiceIssuedEvent | InvoicePaidEvent | InvoiceReminderEvent;              // 2.5.0+
 ```
+
+Every member carries a `delivery_id` (since 2.4.0): required on
+`KycStatusChangedEvent` and the five 2.5.0 events, optional on the rest —
+see `webhooks.md` for the documented-vs-shipped discrepancy on which events
+actually require it.

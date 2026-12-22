@@ -12,7 +12,7 @@ Error
     ├── ValidationError       400 — adds fieldErrors: FieldErrors (Record<string, string[]>)
     ├── NotFoundError         404
     ├── RateLimitError        429 — adds retryAfter?: number (ms)
-    ├── ServerError           5xx, and the default for any unmapped status
+    ├── ServerError           5xx, and the default for any unmapped status (incl. 422 — see below)
     └── NetworkError          no HTTP status at all — network failure, timeout, or cancellation
 ```
 
@@ -42,10 +42,13 @@ Thrown synchronously from `new SuqoClient(...)` for a bad API key format, or a
 `baseUrl` that disagrees with the key's inferred environment (see
 `client-setup.md`). Also thrown by a method call for an argument that would
 otherwise corrupt the request: an empty, `"."` or `".."` id (every method with
-the id in the path, 2.0.0+), `"secret"` as a webhook id, a non-positive-integer
-bank-account id, a snake_case key in `byop.replaceCredentials()`, or a
-non-string `processingFee`. It means "fix the code," not "handle this request
-differently."
+the id in the path, 2.0.0+), `"secret"` as a webhook id, a snake_case key in
+`byop.replaceCredentials()`, a non-string `processingFee`, empty params
+to `subSellers.resubmitKyc()` or (2.5.0+) `subSellers.updateMdr()`, or a
+`subSellers.*` or (2.5.0+) `feeInvoices.*` call on a `withAccount()` client.
+(Through 2.4.x a non-positive-integer bank-account id threw too; 2.5.0's
+`bnkac_…` string ids get only the common empty/`"."`/`".."` check.) It
+means "fix the code," not "handle this request differently."
 
 ## `ValidationError` normalizes three wire shapes into one
 
@@ -77,6 +80,21 @@ One trap: a **wrong bank-account OTP** is field-keyed on a field named
 `code` — `{ "code": "Invalid verification code." }` → `fieldErrors.code`. Tell
 it apart from a coded refusal by `detail`: only a refusal has one. See
 `bank-accounts.md`.
+
+## A 422 is a `ServerError`, not a `ValidationError`
+
+`mapHttpError` maps only 400 to `ValidationError`; any status it doesn't
+know, 422 included, falls through to `ServerError`. That matters for the
+plan-change calls: `subscriptions.changePreview()`/`change()` answer **422**
+for a plan that can't change and — since the API's December 2026 release,
+documented from SDK 2.5.0 — for an invalid field too (it used to be a 400
+`ValidationError`);
+`cancelScheduledChange()` answers 422 once the booked change is `locked`;
+and `updateBillingCycle()` answers 422 while a change is booked. Check
+`err instanceof ServerError && err.status === 422`, then read `message`, or
+the field errors from `rawBody` (e.g. `{ amount: ["…"] }`) — `fieldErrors`
+exists only on `ValidationError`. A 422 is never auto-retried (only 429/5xx
+are, and these are writes anyway). See `subscriptions.md#changing-the-plan-240`.
 
 ## `KycRequiredError` vs `PermissionDeniedError` — both are 403
 
@@ -123,14 +141,17 @@ retries them — wait `retryAfter` and retry yourself.
 ## Retries — the headline rule
 
 **Reads** (`list`, `autoPaging`, `retrieve`, `retrieveSecret`,
-`listPaymentMethods`) retry on `NetworkError`, `429`, and `5xx`, with
-full-jitter exponential backoff (base 500ms, capped at 8s), up to
+`listPaymentMethods`, `retrieveMdr` — every `GET`) retry on `NetworkError`,
+`429`, and `5xx`, with full-jitter exponential backoff (base 500ms, capped at
+8s), up to
 `maxRetries` (default 2 → 3 attempts total), honoring `Retry-After` when
 present.
 
 **Writes** (every `create`, `update`, `replace`, `delete`, `cancel`,
-`updateBillingCycle`, `resume`, `renew`, `testDelivery`, `sendOtp`,
-`replaceCredentials`, `updateProcessingFee`) **never retry**, regardless of
+`updateBillingCycle`, `resume`, `renew`, `changePreview`, `change`,
+`cancelScheduledChange`, `testDelivery`, `sendOtp`, `replaceCredentials`,
+`updateProcessingFee`, `register`, `requestConsent`, `verifyConsent`,
+`resubmitKyc`, `updateMdr`) **never retry**, regardless of
 `maxRetries`. There's no idempotency-key support yet — a blindly-retried
 write could double-act, e.g. open a second checkout session. A `NetworkError`
 from a write means it may or may not have landed; reconcile by re-reading,

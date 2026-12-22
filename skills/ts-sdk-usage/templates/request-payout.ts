@@ -22,7 +22,7 @@ export async function addBankAccount(): Promise<BankAccount> {
     accountNumber: "0123456789", // 7–21 characters
     branch: "Kathmandu",
   });
-  await suqo.bankAccounts.sendOtp(account.id); // id is a number, unlike most SUQO ids
+  await suqo.bankAccounts.sendOtp(account.id); // id is the "bnkac_…" string (a number before 2.5.0)
   return account;
 }
 
@@ -32,7 +32,7 @@ export async function addBankAccount(): Promise<BankAccount> {
  * the message in fieldErrors.code (a field error, no `detail`); a refusal such
  * as a pending payout carries a reason in rawBody.code instead.
  */
-export async function verifyBankAccount(id: number, code: string): Promise<BankAccount> {
+export async function verifyBankAccount(id: string, code: string): Promise<BankAccount> {
   return getSuqoClient().bankAccounts.update(id, { code });
 }
 

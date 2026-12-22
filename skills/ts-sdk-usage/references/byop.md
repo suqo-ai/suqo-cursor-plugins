@@ -1,5 +1,14 @@
 # BYOP — bring your own payment (`@suqo/sdk` 2.2.0+)
 
+**`esewa_intent` is gone as of 2.4.0** — not just deprecated. It was removed
+from both the `ByopCredentials` and `PaymentType` unions in the shipped
+`.d.ts` (confirmed directly). 2.3.0 kept the `esewa_intent` member around
+specifically so existing code still compiled while the API refused it at
+runtime; 2.4.0 dropped that member outright, so `{ paymentType:
+"esewa_intent", ... }` passed directly as `ByopCredentials` no longer
+type-checks — upgrading code needs `paymentType: "esewa"` with the optional
+`intentMerchantSecret` field instead; see below.
+
 `suqo.byop` — `listPaymentMethods`, `replaceCredentials`,
 `updateProcessingFee`. Signatures in `api-surface.md`.
 
@@ -24,9 +33,9 @@ const esewa = methods.find((m) => m.paymentType === "esewa");
 ```
 
 `PaymentMethod`: `paymentTypeId` (a UUID — what the two writes take),
-`paymentType` (`"esewa"`, `"esewa_intent"` (deprecated, see below),
-`"khalti"`, `"nps"`, `"connectips"`, `"fonepay-checkout"`, or any newer
-string), `alias`
+`paymentType` (`"esewa"`, `"khalti"`, `"nps"`, `"connectips"`,
+`"fonepay-checkout"`, or any newer string — `"esewa_intent"` was a member
+here too through 2.3.0, dropped in 2.4.0, see below), `alias`
 (`string | null`), `logo` (`string | null`), `order`, `isActive` (`false` when
 hidden), `fee` (`string | null` — your own processing fee on BYOP, `"0.00"`
 when unset; `null` for Khalti, NPS and cash, and possibly when not on BYOP),
@@ -61,11 +70,18 @@ await suqo.byop.replaceCredentials(esewa.paymentTypeId, {
 | `paymentType` | Fields |
 | --- | --- |
 | `esewa` | `productCode`, `merchantSecret`; optional `intentMerchantSecret` (2.3.0+ — your eSewa Intent access key, turns on eSewa's mobile payments; left out, mobile buyers get the web form) |
-| `esewa_intent` **(deprecated, 2.3.0+)** | `productCode`, `merchantSecret` — retired by the API (2026-11-26): saving credentials for it is now a `ValidationError` ("This payment method is not available."). Kept only so existing code still compiles; use `esewa` with `intentMerchantSecret` instead. |
 | `khalti` | `merchantSecret` |
 | `nps` | `merchantId`, `merchantName`, `apiUsername`, `apiPassword`, `merchantSecret`, `isWebhooksUrlSet: true` |
 | `connectips` | `merchantId`, `appId`, `appName`, `appPassword`, `pfx`, `pfxPassword`, `isResponseUrlConfirmation: true` |
 | `fonepay-checkout` | `username`, `password`, `privateKey`, `terminalId` |
+
+**`esewa_intent` history**: the API retired this payment type on
+2026-11-26 (saving credentials for it became a `ValidationError`, "This
+payment method is not available."); the SDK kept a deprecated
+`esewa_intent` member in `ByopCredentials`/`PaymentType` through 2.3.0 so
+existing code still compiled, then dropped it outright in 2.4.0. There is
+no `esewa_intent` row in this table any more — use `esewa` with
+`intentMerchantSecret` above.
 
 **Credentials are never returned** — it resolves `void`. The API checks them
 in the background: call `listPaymentMethods()` later and read `isVerified`.

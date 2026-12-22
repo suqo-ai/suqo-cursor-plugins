@@ -6,10 +6,18 @@ per seller**. A payout needs it **verified** (see `payouts.md`).
 
 ## The record
 
-`BankAccount`: `id` (**`number`** — the one integer id in the SDK; anything
-but a positive integer throws `SuqoConfigError` before a request), `bankName`,
-`accountName`, `branch`, `accountNumberMasked`, `verifiedAt` (`string | null`
-— `null` until first verified), `createdAt`, `updatedAt`.
+`BankAccount`: `id` (**a `string` since 2.5.0** — the account's public id,
+`"bnkac_…"`; it was an integer before), `bankName`, `accountName`, `branch`,
+`accountNumberMasked`, `verifiedAt` (`string | null` — `null` until first
+verified), `createdAt`, `updatedAt`.
+
+**Upgrading from 2.4.x:** `retrieve`/`update`/`delete`/`sendOtp` take
+`id: string | number` (the unexported `BankAccountId`); a `number` still
+compiles but is deprecated, kept only so 2.x code keeps building. Code that
+stored `.id` as a number, or did arithmetic/integer checks on it, is now
+wrong — treat it as an opaque string like every other id. The id is only
+checked for being empty, `"."` or `".."` (`SuqoConfigError`); 2.4.x's
+positive-integer check is gone.
 
 `accountNumberMasked` holds the **full** account number while the account is
 unverified, and `****4521` once verified. Don't log or display it before

@@ -57,6 +57,14 @@ export async function handleSubscriptionWrite<T>(
       // anyway. retryAfter is in milliseconds.
       return { status: 429, body: { message: err.message, retryAfter: err.retryAfter } };
     }
+    if (err instanceof ServerError && err.status === 422) {
+      // A refusal, not an outage (2.5.0+): updateBillingCycle() while a plan change is
+      // booked, and the plan-change calls. Reason in message; field errors, if any, in rawBody.
+      const raw = err.rawBody;
+      // A field-keyed body ({ amount: ["…"] }) has no detail: pass it on so the caller sees which field.
+      const fieldErrors = typeof raw === "object" && raw !== null && !("detail" in raw) ? raw : undefined;
+      return { status: 422, body: fieldErrors ? { message: err.message, fieldErrors } : { message: err.message } };
+    }
     if (err instanceof ServerError) {
       return { status: 502, body: { message: "SUQO is temporarily unavailable." } };
     }
